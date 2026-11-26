@@ -108,12 +108,18 @@ tail -20 /var/log/joggo-rerun.log                                  # what it has
 - **Window** — previous boot's end (from `journalctl --list-boots -o json`) through boot + 35 min.
   It *polls* across that window rather than checking once, because the post-reboot failure lands
   several minutes after boot; a one-shot check at boot is too early to see it.
-- **Scope** — a run qualifies only if one of its **failed** jobs reports `runner_name: joggo`.
-  Match on the runner *name*, not the label set: 10 of the 12 callers use the subset labels
-  (`self-hosted, linux, x64`) with no `joggo` in them. Repo list: `/etc/joggo-rerun/repos`, kept in
-  step with the `-Repos` default in `monitor/day-report.ps1`.
+- **Scope** — a run qualifies only if one of its **failed** jobs ran on a runner whose name
+  **starts with** `joggo` (`joggo`, `joggo-2`, `joggo-3`, …). Match on the runner *name*, not the
+  label set: 10 of the 12 callers use the subset labels (`self-hosted, linux, x64`) with no
+  `joggo` in them. An exact `joggo` match silently skipped every job killed on slot 2 or 3.
+  Repo list: `/etc/joggo-rerun/repos`, kept in step with the `-Repos` default in
+  `monitor/day-report.ps1`. Check every entry against the API after editing it: a truncated
+  name is a repo that is quietly never covered.
 - **Rails** — one retry per run ever (`/var/lib/joggo-rerun/state.json`, survives reboots), skips runs
-  already at attempt ≥3, caps at 10 per pass, never fails the boot transaction.
+  already at attempt ≥3, **skips a run that a newer run of the same workflow and branch supersedes**
+  (re-running an old commit can cancel the new commit's run through `cancel-in-progress`), caps at
+  10 per pass and **6 per rolling hour** across passes and reboots (`CI_RERUN_MAX_PER_HOUR`; a
+  capped run stays unrecorded so a later pass can take it), never fails the boot transaction.
 - **Auth** — the Windows `gh.exe` over WSL interop, already signed in via the Windows keyring, so
   **no PAT is stored on the box**. Verified to work from inside a systemd unit, not just an
   interactive shell. Falls back to `/etc/joggo-rerun/token`.

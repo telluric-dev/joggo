@@ -43,6 +43,11 @@ DAY_REPORT_PS1="${CI_RERUN_DAY_REPORT:-C:/Users/you/joggo/monitor/day-report.ps1
 # appone and appfour spell the full set. Every job that lands here reports
 # runner_name "joggo" regardless of which label set requested it, so keying on
 # the name is what actually covers the fleet. The label stays as a fallback.
+#
+# It is a name PREFIX: slots register as joggo, joggo-2, joggo-3. On the box this came
+# from it was an exact match until 2026-11-22, so a reboot-killed job on slot 2 or 3 was
+# never retried unless it also requested the label -- measured on a real run, the old test
+# counted 1 of its 2 killed jobs.
 RUNNER_NAME="${CI_RERUN_RUNNER_NAME:-joggo}"
 RUNNER_LABEL="${CI_RERUN_LABEL:-joggo}"
 
@@ -57,6 +62,10 @@ PRE_MINUTES="${CI_RERUN_PRE_MINUTES:-30}"
 # up on a run that has already been attempted many times.
 MAX_RERUNS_PER_PASS="${CI_RERUN_MAX:-10}"
 MAX_RUN_ATTEMPTS="${CI_RERUN_MAX_ATTEMPTS:-3}"
+# A pass cap alone does not bound a watch window of many passes, nor several boots in an
+# hour (Windows Update chains reboots). This one is global and survives reboots.
+MAX_RERUNS_PER_HOUR="${CI_RERUN_MAX_PER_HOUR:-6}"
+RERUN_STAMPS="$STATE_DIR/rerun-stamps"
 
 DRY_RUN=0
 ONCE=0
@@ -178,6 +187,36 @@ state_record() {
     "$STATE_FILE" >"$tmp" 2>/dev/null && mv "$tmp" "$STATE_FILE" || rm -f "$tmp"
 }
 
+# Epoch stamps of the re-runs actually requested, one per line, last hour kept.
+reruns_last_hour() {
+  local cutoff=$(( $(date +%s) - 3600 ))
+  [[ -f "$RERUN_STAMPS" ]] || { echo 0; return; }
+  awk -v c="$cutoff" '$1 >= c' "$RERUN_STAMPS" | wc -l
+}
+
+rerun_stamp() {
+  local cutoff=$(( $(date +%s) - 3600 )) tmp
+  mkdir -p "$STATE_DIR"
+  tmp=$(mktemp)
+  { [[ -f "$RERUN_STAMPS" ]] && awk -v c="$cutoff" '$1 >= c' "$RERUN_STAMPS"; date +%s; } >"$tmp" \
+    && mv "$tmp" "$RERUN_STAMPS" || rm -f "$tmp"
+}
+
+# --- superseded -------------------------------------------------------------
+# A failed run is superseded when a NEWER run of the same workflow on the same
+# branch exists. Re-running it is worse than useless: with cancel-in-progress
+# concurrency the old commit's retry cancels the new commit's run (seen on the
+# original box, 2026-10-31). The newest run carries the current code; its own
+# result is what counts. Prints the superseding run id, or nothing.
+superseded_by() {
+  local repo="$1" run_id="$2" workflow_id="$3" branch="$4" created_at="$5"
+  [[ -n "$workflow_id" && -n "$branch" ]] || return 0
+  api GET "/repos/$repo/actions/workflows/$workflow_id/runs?branch=$(jq -rn --arg b "$branch" '$b|@uri')&per_page=5" \
+    | jq -r --arg id "$run_id" --arg c "$created_at" '
+        [.workflow_runs[]? | select((.id|tostring) != $id and .created_at > $c)]
+        | sort_by(.created_at) | last | .id // empty' 2>/dev/null
+}
+
 # --- root-cause note --------------------------------------------------------
 # day-report.ps1 renders the daily failure page and keeps operator-written
 # root-cause prose in notes.json, keyed by run id. The reboot class is the one
@@ -198,12 +237,13 @@ note_run() {
 # one of its FAILED jobs ran on this box. That second test is what keeps us
 # from retrying genuine failures in ubuntu-latest jobs of the same workflow.
 process_repo() {
-  local repo="$1" runs run_id updated_at attempt jobs failed_here key
+  local repo="$1" runs run_id updated_at attempt workflow_id created_at branch jobs failed_here key newer
 
   runs=$(api GET "/repos/$repo/actions/runs?status=failure&per_page=50")
   [[ -z "$runs" ]] && { log "WARN  $repo: could not list runs"; return 0; }
 
-  while read -r run_id updated_at attempt; do
+  # branch goes last and may be empty (e.g. a tag-triggered run).
+  while read -r run_id updated_at attempt workflow_id created_at branch; do
     [[ -z "$run_id" ]] && continue
     key="$repo#$run_id"
 
@@ -218,10 +258,22 @@ process_repo() {
     jobs=$(api GET "/repos/$repo/actions/runs/$run_id/jobs?per_page=100")
     failed_here=$(printf '%s' "$jobs" | jq -r --arg lbl "$RUNNER_LABEL" --arg rn "$RUNNER_NAME" \
       '[.jobs[]? | select(.conclusion=="failure")
-                 | select(.runner_name == $rn or ((.labels // []) | index($lbl)))] | length' 2>/dev/null)
+                 | select(((.runner_name // "") | startswith($rn)) or ((.labels // []) | index($lbl)))] | length' 2>/dev/null)
     [[ "$failed_here" =~ ^[0-9]+$ ]] || failed_here=0
 
     if (( failed_here == 0 )); then
+      continue
+    fi
+
+    newer=$(superseded_by "$repo" "$run_id" "$workflow_id" "$branch" "$created_at")
+    if [[ -n "$newer" ]]; then
+      log "SKIP  $key: superseded by run $newer on $branch (re-running it could cancel the newer run)"
+      (( DRY_RUN )) || state_record "$key"
+      continue
+    fi
+
+    if (( $(reruns_last_hour) >= MAX_RERUNS_PER_HOUR )); then
+      log "WARN  $key: hit MAX_RERUNS_PER_HOUR=$MAX_RERUNS_PER_HOUR; left for a human (not recorded, a later pass may take it)"
       continue
     fi
 
@@ -233,6 +285,7 @@ process_repo() {
     if api POST "/repos/$repo/actions/runs/$run_id/rerun-failed-jobs" >/dev/null; then
       log "RERUN $key (failed $updated_at, attempt $attempt)"
       state_record "$key"
+      rerun_stamp
       note_run "$run_id" "Infrastructure, not code: the joggo host rebooted during this run (Windows Update), which kills the in-flight job and usually breaks the one GitHub re-dispatches straight after, while WSL2's network stack is still settling. Retried automatically by joggo-rerun-after-reboot."
       RERUNS_THIS_PASS=$(( RERUNS_THIS_PASS + 1 ))
     else
@@ -251,7 +304,7 @@ process_repo() {
       | select(.status == "completed" and .conclusion == "failure")
       | select((.updated_at | fromdateiso8601) >= $ws)
       | select((.updated_at | fromdateiso8601) <= $we)
-      | "\(.id) \(.updated_at) \(.run_attempt // 1)"' 2>/dev/null)
+      | "\(.id) \(.updated_at) \(.run_attempt // 1) \(.workflow_id // "") \(.created_at) \(.head_branch // "")"' 2>/dev/null)
 }
 
 main() {

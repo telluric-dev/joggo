@@ -171,14 +171,49 @@ function Get-RunningJobs {
   # With the output-capture bug this file used to carry (see Invoke-Wsl), that was not
   # hypothetical: exit 0 with everything dropped was a reachable path straight to a
   # restart. Both halves are fixed; this half stays correct regardless of the other.
-  $r = Invoke-Wsl "ps -eo cmd | grep -ac '[R]unner.Worker' || true" 15
-  $first = if([string]::IsNullOrWhiteSpace($r.out)){ '' } else { ($r.out -split "`n")[0].Trim() }
-  if(-not $r.ok){ return -1 }                         # command failed: unknown
-  if([string]::IsNullOrWhiteSpace($first)){ return -1 }  # succeeded but said nothing: unknown
-  $n = 0
-  if(-not [int]::TryParse($first, [ref]$n)){ return -1 } # said something unparseable: unknown
-  $n
+  #
+  # TWO TRIES, THE SECOND ONE PATIENT. On the box this came from (2026-11-23) a single 15s
+  # timeout under disk pressure -- a slow VM, not a wedged one -- read as unknown, and
+  # unknown restarts WSL. A slow VM answers the 45s try; a wedged one answers neither.
+  # Only a NUMBER is an answer: wsl.exe in the E_UNEXPECTED wedge returns at once with an
+  # error message, which is exactly the case the TryParse check below turns into unknown.
+  foreach($t in 15, 45){
+    $r = Invoke-Wsl "ps -eo cmd | grep -ac '[R]unner.Worker' || true" $t
+    $first = if([string]::IsNullOrWhiteSpace($r.out)){ '' } else { ($r.out -split "`n")[0].Trim() }
+    if(-not $r.ok){ continue }                            # command failed: try again, then unknown
+    if([string]::IsNullOrWhiteSpace($first)){ continue }  # succeeded but said nothing: same
+    $n = 0
+    if([int]::TryParse($first, [ref]$n)){ return $n }     # a number: an answer
+  }
+  -1
 }
+
+# A bounded `wsl --shutdown`. On the original box the unbounded call hung for the whole of a
+# wedge (2026-11-23: the operator's own `wsl --shutdown` never returned either), and a guard
+# stuck inside it is a guard that never logs again.
+function Stop-Wsl([int]$TimeoutSec = 90){
+  $p = Start-Process -FilePath 'wsl.exe' -ArgumentList '--shutdown' -PassThru -WindowStyle Hidden
+  if($p.WaitForExit($TimeoutSec * 1000)){ return $true }
+  try { $p.Kill() } catch {}
+  $false
+}
+
+# THE ALARM, for what this script cannot fix by itself. A wedge that `wsl --shutdown` cannot
+# clear needs an elevated WSLService restart or a reboot, and a non-elevated guard can do
+# neither. Before this the case was simply silence: 18 hours of it on the original box
+# (2026-11-22/23) while the slots kept taking jobs and nothing could see into the VM.
+$AlarmFile = Join-Path (Split-Path $LogFile) 'ALARM.txt'
+function Raise-Alarm([string]$m){
+  Log "ALARM: $m"
+  try { Set-Content -Path $AlarmFile -Value ("{0}  {1}" -f (Get-Date -Format 'yyyy-MM-ddTHH:mm:ssK'), $m) -Encoding utf8 -ErrorAction Stop } catch {
+    [Console]::Error.WriteLine("wsl-mem-guard: could not write $AlarmFile -- $($_.Exception.Message)")
+  }
+  try { & msg.exe * /TIME:0 ("joggo: " + $m) 2>$null } catch {}
+}
+function Clear-Alarm {
+  if(Test-Path $AlarmFile){ Remove-Item $AlarmFile -ErrorAction SilentlyContinue; Log "  alarm cleared" }
+}
+$HumanFix = "Needs a human: in an elevated shell 'Stop-Process -Name wsl -Force; Restart-Service WSLService -Force; wsl --shutdown', or a reboot."
 
 function Get-Slots {
   # Slot numbers from systemd, so this follows the box rather than a hardcoded list.
@@ -252,7 +287,48 @@ if($Status){
   "held slots  : $(if($state.heldSlots){($state.heldSlots -join ', ')}else{'none'})"
   "last restart: $(if($state.lastRestart){$state.lastRestart}else{'never'})"
   "log         : $LogFile"
+  "wedge passes: $(if($state.wedgePasses){$state.wedgePasses}else{0})"
+  "alarm       : $(if(Test-Path $AlarmFile){(Get-Content $AlarmFile -Raw).Trim()}else{'none'})"
   exit 0
+}
+
+# ---- is WSL answering at all? (every pass, whatever memory says) ----
+# The rest of this script only looks at WSL under memory pressure, so on the original box a
+# wedged VM with plenty of free RAM produced no log line at all for 18 hours. Now: one pass
+# of silence is noted, two in a row (~10 min) is a wedge and is restarted, and a restart that
+# does not take raises the alarm. The slots usually keep running jobs through a wedge, so the
+# restart can kill one; watchdog/rerun-after-reboot.sh re-runs jobs killed that way.
+if(-not ($state.PSObject.Properties.Name -contains 'wedgePasses')){ $state | Add-Member -NotePropertyName wedgePasses -NotePropertyValue 0 }
+if($jobs -ge 0){
+  if($state.wedgePasses -gt 0){ Log "WSL answering again after $($state.wedgePasses) silent pass(es)"; $state.wedgePasses = 0; if(-not $DryRun){ Write-State $state } }
+  Clear-Alarm
+} else {
+  $state.wedgePasses = [int]$state.wedgePasses + 1
+  Log "WSL DID NOT ANSWER (twice this pass; silent pass $($state.wedgePasses)) free=${free}MB vmmem=${vmmem}MB"
+  if(-not $DryRun){ Write-State $state }
+  if($state.wedgePasses -ge 2){
+    $since = if($state.lastRestart){ [int]((Get-Date) - [DateTime]::Parse($state.lastRestart)).TotalMinutes } else { 99999 }
+    if($since -lt $CooldownMinutes){
+      Raise-Alarm "WSL still not answering ${since}m after the last restart. $HumanFix"
+      exit 1
+    }
+    if($DryRun){ Log "  [dry-run] would run a bounded wsl --shutdown to clear the wedge"; exit 0 }
+    Log "WEDGE: restarting WSL (any running job is killed; rerun-after-reboot re-runs it)"
+    if(-not (Stop-Wsl 90)){
+      Raise-Alarm "wsl --shutdown hung for 90s. $HumanFix"
+      $state.lastRestart = (Get-Date).ToString('o'); Write-State $state
+      exit 1
+    }
+    Start-Sleep -Seconds 12
+    # 300s, not 120: on the original box a restarted distro took ~4 minutes to answer, and a
+    # 120s check raised a false alarm on a VM that was in fact coming up.
+    $r = Invoke-Wsl "systemctl is-system-running --wait >/dev/null 2>&1; uptime" 300
+    $state.lastRestart = (Get-Date).ToString('o')
+    if($r.ok){ Log "  distro back after wedge: $($r.out)"; $state.wedgePasses = 0; Clear-Alarm }
+    else { Raise-Alarm "WSL restarted but still does not answer ($($r.err)). $HumanFix" }
+    Write-State $state
+    exit 0
+  }
 }
 
 # ---- healthy: release any hold this guard placed, and leave ----
@@ -352,18 +428,23 @@ if($state.lastRestart){
   }
 }
 
-$why = if($critical){ "free below critical" } elseif($overdue){ "held ${heldFor}m without draining" } else { "slots idle" }
+$why = if($critical){ "free below critical" } elseif($overdue){ "held ${heldFor}m without draining" } elseif($jobs -lt 0){ "jobs unknown (WSL did not answer)" } else { "slots idle" }
 Log "RESTARTING WSL — $why. jobs=$jobs free=${free}MB vmmem=${vmmem}MB"
 if($jobs -gt 0){ Log "  NOTE: $jobs job(s) will be killed by this. They will report 'lost communication with the server' and need re-running." }
 
 if($DryRun){ Log "  [dry-run] would run: wsl --shutdown, then restart the distro and resume the held slots"; exit 0 }
 
 try {
-  & wsl.exe --shutdown 2>&1 | ForEach-Object { Log "  wsl --shutdown: $_" }
+  if(-not (Stop-Wsl 90)){
+    Raise-Alarm "wsl --shutdown hung for 90s during a memory restart. $HumanFix"
+    $state.lastRestart = (Get-Date).ToString('o'); Write-State $state
+    exit 1
+  }
   Start-Sleep -Seconds 12
   # Bring the distro back. systemd starts the slot units (both are `enabled`), so the
   # runners return by themselves; this call exists to boot the VM and prove it answers.
-  $r = Invoke-Wsl "systemctl is-system-running --wait >/dev/null 2>&1; uptime" 120
+  # 300s: a restarted distro took ~4 minutes to answer on the original box.
+  $r = Invoke-Wsl "systemctl is-system-running --wait >/dev/null 2>&1; uptime" 300
   Log "  distro back: $(if($r.ok){$r.out}else{'did not answer — ' + $r.err})"
 
   # Release the holds this guard placed. The slot units are already up; the flag is the

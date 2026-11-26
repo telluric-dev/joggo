@@ -115,6 +115,17 @@ and a file-sync client, not by the VM. **A restart is a remedy for stale VM
 cache, not for pressure from elsewhere**, and nothing in the signal distinguishes
 those two cases.
 
+**It also watches WSL itself, not only memory.** WSL's control plane can wedge while
+the slots keep running jobs: `wsl.exe` returns `E_UNEXPECTED` or hangs, and everything
+on the Windows side, the guard included, goes blind. When the guard looked at WSL only
+under memory pressure, a wedge with healthy memory produced no log line at all, for 18
+hours once. Now every pass asks the VM for its job count (twice, 15 s then 45 s; only a
+*number* counts as an answer, because the wedge prints an error at once). Two silent
+passes in a row restart WSL with a bounded `wsl --shutdown`. If that hangs, falls inside
+the cooldown, or the VM still does not answer within 5 minutes, the guard raises an
+**alarm**: `C:\ProgramData\joggo\ALARM.txt` plus a desktop message naming the elevated
+fix. The alarm clears itself when WSL answers again.
+
 ## 6. The biggest consumer was not the runner
 
 The single largest process on this box, for the whole observation window, was

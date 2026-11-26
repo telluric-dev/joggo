@@ -35,6 +35,7 @@ and a working fix for. Each link goes to the write-up, whether or not you use jo
 | Jobs queued forever, runner `active`, log silent, 0% CPU | A listener hung inside its token refresh. [docs/recovery.md §3](docs/recovery.md#3-failure-b--wedged-listener-hung-but-alive) |
 | `The job was not acquired by Runner of type self-hosted even after multiple attempts` | GitHub's acquisition timeout racing the runner's restart between jobs. [docs/memory-pressure.md §8](docs/memory-pressure.md#8-how-to-tell-an-acquisition-death-from-a-real-failure) |
 | `The self-hosted runner lost communication with the server` after a Windows Update | The reboot killed the job; joggo re-runs it. [docs/operations.md](docs/operations.md#automatic-retry-after-a-reboot) |
+| `Catastrophic failure` / `Wsl/Service/E_UNEXPECTED`, or `wsl.exe` hangs, and the runner "looks dead" | WSL's control channel wedged (after 3 of 3 reboots here) while the runner kept working; joggo's guard now detects it and restarts WSL itself. [docs/wsl2-wedge.md](docs/wsl2-wedge.md) |
 | The PC runs out of memory and builds die, with no obvious culprit | Usually not the runner: a terminal emulator grew to 6 GB here. [docs/memory-pressure.md](docs/memory-pressure.md) |
 
 ---

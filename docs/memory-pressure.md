@@ -124,7 +124,8 @@ hours once. Now every pass asks the VM for its job count (twice, 15 s then 45 s;
 passes in a row restart WSL with a bounded `wsl --shutdown`. If that hangs, falls inside
 the cooldown, or the VM still does not answer within 5 minutes, the guard raises an
 **alarm**: `C:\ProgramData\joggo\ALARM.txt` plus a desktop message naming the elevated
-fix. The alarm clears itself when WSL answers again.
+fix. The alarm clears itself when WSL answers again. The wedge itself, what was measured
+and how to clear it by hand: [wsl2-wedge.md](wsl2-wedge.md).
 
 ## 6. The biggest consumer was not the runner
 
